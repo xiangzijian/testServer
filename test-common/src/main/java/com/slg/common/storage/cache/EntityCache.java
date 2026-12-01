@@ -1,185 +1,252 @@
 package com.slg.common.storage.cache;
 
 import com.slg.common.storage.model.EntityData;
-import com.slg.common.storage.repo.EntityRepository;
-import com.slg.common.thread.SerialExecutor;
+import com.slg.common.storage.model.EntityRegistry;
+import com.slg.common.storage.model.KeyCodec;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 
 /**
- * 通用运行时热数据内存缓存管理器，采用两层索引结构：{@code ownerId -> OwnerSlot -> (表类型 -> TableEntry)}。
- * <p><b>为什么按 ownerId 做第一层字典：</b>
+ * 纯内存实体缓存容器（L1 热数据层），与 {@link com.slg.common.storage.dao.RedisEntityDao}、
+ * {@link com.slg.common.storage.dao.MysqlEntityDao} 平级。
+ * <p><b>职责边界：</b>
  * <ul>
- *     <li>外层 {@link ConcurrentHashMap} 只存活跃 {@code ownerId}，散列项数量比平铺 {@code (ownerId, table)} 少一个数量级，
- *     且查询热路径不创建临时 key 对象；</li>
- *     <li>内层 {@link OwnerSlot} 利用 {@link SerialExecutor} 同 {@code ownerId} 串行的特性，只用普通 {@code HashMap} 零并发开销；</li>
- *     <li>定时淘汰按 {@code ownerId} 分桶扫描，每个 {@code ownerId} 只需向 {@code bizExecutor} 投递 1 个任务，一口气检查它名下所有表。</li>
+ *     <li>只做纯内存的装载（{@link #load}）、查询（{@link #getOne} / {@link #get} / {@link #list}）、
+ *     写入（{@link #put}）、删除（{@link #remove}）与卸载（{@link #evict} / {@link #evictOwner}）；</li>
+ *     <li><b>零 IO、零线程池依赖</b>：不持有 {@code EntityRepository}、{@code WriteBuffer} 或任何 {@code Executor}，
+ *     不主动回源查 Redis/MySQL；什么时候拉取、什么时候落盘、什么时候满足条件可以卸载，全部由上层编排；</li>
+ *     <li><b>不记录活跃时间</b>：是否卸载由业务服按归属实体的在线/离线状态决定（例如离线超过一定时间且写缓冲已全部写出），
+ *     本类只提供 {@link #loadedTypes}、{@link #evict}、{@link #evictOwner} 供上层调用；</li>
+ *     <li>采用 {@code ownerId -> OwnerSlot -> (Class -> TableEntry)} 两层字典，单个 {@code ownerId} 的方法由调用方保证在
+ *     同一业务串行线程调用，内层零锁开销。</li>
  * </ul>
- * <p><b>核心职责：</b>
- * <ol>
- *     <li><b>异步加载与合并（Singleflight）：</b>通过 {@link #withTable} / {@link #withTables} 声明需要的表；
- *     已全部就绪时零切换同步执行；缺失的表提交到外部 {@code loaderExecutor} 并行加载（同表并发请求合并为一次查库），
- *     全部拉完切回 {@code bizExecutor} 后再执行业务回调；</li>
- *     <li><b>内存与落盘一致：</b>通过 {@link #save} / {@link #saveNow} / {@link #delete} 同时维护内存表与
- *     {@link EntityRepository}；</li>
- *     <li><b>安全空闲淘汰：</b>外部定时器周期调用 {@link #tick()} 按桶扫描 {@code owners}，切到 {@code bizExecutor}
- *     逐表校验「已加载 + 无等待者 + WriteBuffer 无未写数据 + {@link EvictPolicy#canEvict} 返回 true」后卸载。</li>
- * </ol>
- * <p><b>设计边界：</b>不感知玩家、联盟、地块等业务聚合概念，不自行创建线程；执行器均由各服启动器注入。
  */
 public final class EntityCache {
 
-    private final EntityRepository repository;
-    private final SerialExecutor bizExecutor;
-    private final Executor loaderExecutor;
-    private final EvictPolicy evictPolicy;
-    private final TableLoadListener loadListener;
-    /** 淘汰扫描分桶数，每次 tick() 只扫描一个桶的 ownerId，把检查压力摊平。 */
-    private final int evictBuckets;
-    /** 单张表 LOADING 期间最多允许排队的等待回调数，超出直接回调 onError 防止内存打爆。 */
-    private final int maxWaitersPerTable;
+    /**
+     * 仅用于校验已注册表类型与主键列数，纯内存无 IO。
+     */
+    private final EntityRegistry registry;
 
     /**
-     * 外层索引：ownerId -> 该 owner 的内存表集合。
-     * 只在对应 ownerId 的 bizExecutor 线程中增删；定时线程 {@link #tick()} 只读遍历 {@code keySet()}，严禁访问 {@link OwnerSlot} 内部。
+     * 外层字典：ownerId -> 该 owner 已装载的表集合。
      */
     private final ConcurrentHashMap<Long, OwnerSlot> owners = new ConcurrentHashMap<>();
-    /** 当前缓存在内存中的表总数（跨所有 ownerId，含 LOADING 与 LOADED），供监控 O(1) 读取。 */
+
+    /**
+     * 当前驻留在内存中的表总数（跨所有 ownerId），供监控 O(1) 读取。
+     */
     private final AtomicInteger cachedTableCount = new AtomicInteger();
-    /** 只在调用 {@link #tick()} 的定时线程读写。 */
-    private int evictCursor;
+
+    public EntityCache(EntityRegistry registry) {
+        this.registry = Objects.requireNonNull(registry, "registry");
+    }
+
+    // ---------------------------------------------------------------- 装载（外部从存储拉好实体后塞入内存）
 
     /**
-     * @param repository         底层统一存储门面（用于 IO 线程拉取表数据，以及业务线程 save/delete）
-     * @param bizExecutor        业务串行执行器（按 ownerId 路由，所有内存读写与状态流转都在这里执行）
-     * @param loaderExecutor     异步加载线程池（阻塞调用 repository.list，建议使用有界线程池以支持同一 owner 多表并行加载）
-     * @param evictPolicy        业务自定义的淘汰否决策略
-     * @param loadListener       单表加载完成后的监听回调，可传 {@link TableLoadListener#NOOP}
-     * @param evictBuckets       定时淘汰扫描的分桶数，每次 {@link #tick()} 扫描一个桶
-     * @param maxWaitersPerTable 单张表 LOADING 期间最多允许排队的等待回调数
+     * 将外部已拉取好的某张表实体集合装载进内存（即使 {@code entities} 为空，也标记该表已装载）。
+     * 若该表已在内存中，用最新传入的数据整表覆盖；首次装载时递增 {@link #cachedTableCount}。
      */
-    public EntityCache(EntityRepository repository, SerialExecutor bizExecutor, Executor loaderExecutor,
-                       EvictPolicy evictPolicy, TableLoadListener loadListener,
-                       int evictBuckets, int maxWaitersPerTable) {
-        if (evictBuckets <= 0 || maxWaitersPerTable <= 0) {
-            throw new IllegalArgumentException("evictBuckets and maxWaitersPerTable must be positive");
+    public <T extends EntityData> void load(long ownerId, Class<T> type, Collection<T> entities) {
+        Objects.requireNonNull(type, "type");
+        Objects.requireNonNull(entities, "entities");
+        registry.meta(type);
+        TableEntry entry = new TableEntry();
+        for (T entity : entities) {
+            checkOwnership(ownerId, type, entity);
+            entry.rows.put(rowKey(entity), entity);
         }
-        this.repository = Objects.requireNonNull(repository, "repository");
-        this.bizExecutor = Objects.requireNonNull(bizExecutor, "bizExecutor");
-        this.loaderExecutor = Objects.requireNonNull(loaderExecutor, "loaderExecutor");
-        this.evictPolicy = Objects.requireNonNull(evictPolicy, "evictPolicy");
-        this.loadListener = loadListener == null ? TableLoadListener.NOOP : loadListener;
-        this.evictBuckets = evictBuckets;
-        this.maxWaitersPerTable = maxWaitersPerTable;
-    }
-
-    // ---------------------------------------------------------------- 异步确保表就绪（入口）
-
-    /**
-     * 确保单张表已加载进内存，然后在该 {@code ownerId} 的 {@code bizExecutor} 线程执行 {@code action}。
-     * 必须在 {@code ownerId} 对应的 {@code bizExecutor} 槽位线程调用。
-     */
-    public void withTable(long ownerId, Class<? extends EntityData> type, Runnable action, Consumer<Throwable> onError) {
-        withTables(ownerId, List.of(type), action, onError);
+        OwnerSlot slot = owners.computeIfAbsent(ownerId, k -> new OwnerSlot());
+        if (slot.tables.put(type, entry) == null) {
+            cachedTableCount.incrementAndGet();
+        }
     }
 
     /**
-     * 确保多张表全部已加载进内存，然后在该 {@code ownerId} 的 {@code bizExecutor} 线程同步执行 {@code action}。
-     * <p>实现要点：
-     * <ol>
-     *     <li>先调用 {@code bizExecutor.assertInSlot(ownerId)} 校验线程，只需查一次 {@code owners.computeIfAbsent(ownerId, ...)}；</li>
-     *     <li>去重后检查每张表状态：全部 {@code LOADED} 时逐个 {@code touch()} 并直接同步运行 {@code action}；</li>
-     *     <li>存在缺失或 {@code LOADING} 的表时，先对已 {@code LOADED} 的表 {@code touch()} 防中途被淘汰，再用共享计数器等待缺失表就绪；</li>
-     *     <li>对缺失的表创建 {@code LOADING} 条目放入 {@code slot.tables}，提交到 {@code loaderExecutor} 调 {@code repository.list}，
-     *     完成后通过 {@code bizExecutor.execute(ownerId, ...)} 切回业务线程挂载、回调 {@code loadListener} 并唤醒等待者。</li>
-     * </ol>
+     * 判断该 {@code ownerId} 的指定表是否已经装载在内存中。
      */
-    public void withTables(long ownerId, Collection<Class<? extends EntityData>> types,
-                           Runnable action, Consumer<Throwable> onError) {
-        throw new UnsupportedOperationException("TODO");
-    }
-
-    // ---------------------------------------------------------------- 同步内存读（仅 biz 线程，表须已 LOADED）
-
-    /** 判断某张表当前是否已加载就绪。仅在 {@code ownerId} 的 {@code bizExecutor} 线程调用。 */
     public boolean isLoaded(long ownerId, Class<? extends EntityData> type) {
-        throw new UnsupportedOperationException("TODO");
+        OwnerSlot slot = owners.get(ownerId);
+        return slot != null && slot.tables.containsKey(type);
     }
 
+    // ---------------------------------------------------------------- 纯内存查询（未装载或不存在均返回 null / 空列表）
+
     /**
-     * 读取 1:1 表（主键仅含 ownerId）的唯一实体，不存在返回 null；表未加载时抛出 {@link IllegalStateException}。
+     * 查询 1:1 表（主键只有 ownerId）的单行实体；表未装载或该行不存在时返回 {@code null}。
      */
     public <T extends EntityData> T getOne(Class<T> type, long ownerId) {
-        throw new UnsupportedOperationException("TODO");
+        return get(type, ownerId);
     }
 
     /**
-     * 按完整主键读取 1:N 表中的单行实体，不存在返回 null；表未加载时抛出 {@link IllegalStateException}。
+     * 按完整主键查询单行实体；表未装载或该行不存在时均返回 {@code null}。
      */
     public <T extends EntityData> T get(Class<T> type, Object... keys) {
-        throw new UnsupportedOperationException("TODO");
+        TableEntry entry = entry(KeyCodec.ownerOf(keys), type);
+        if (entry == null) {
+            return null;
+        }
+        return type.cast(entry.rows.get(rowKey(type, keys)));
     }
 
     /**
-     * 读取某张表在内存中的全部行副本；表未加载时抛出 {@link IllegalStateException}。
+     * 查询该 {@code ownerId} 在指定表下当前内存中的全部实体副本；表未装载或无数据时返回空列表。
      */
     public <T extends EntityData> List<T> list(Class<T> type, long ownerId) {
-        throw new UnsupportedOperationException("TODO");
+        TableEntry entry = entry(ownerId, type);
+        if (entry == null || entry.rows.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<T> result = new ArrayList<>(entry.rows.size());
+        for (EntityData entity : entry.rows.values()) {
+            result.add(type.cast(entity));
+        }
+        return result;
     }
 
-    // ---------------------------------------------------------------- 同步内存写（仅 biz 线程：改内存 + 写缓冲）
-
-    /** 新增或更新一行：校验表已 {@code LOADED}，写入内存表，并调用 {@code repository.save(bizExecutor, entity)}。 */
-    public void save(EntityData entity) {
-        throw new UnsupportedOperationException("TODO");
-    }
-
-    /** 关键新增或更新：写入内存表，并调用 {@code repository.saveNow(bizExecutor, entity)} 立即提交写出。 */
-    public void saveNow(EntityData entity) {
-        throw new UnsupportedOperationException("TODO");
-    }
-
-    /** 删除一行：校验表已 {@code LOADED}，从内存表移除，并调用 {@code repository.delete(bizExecutor, entity)}。 */
-    public void delete(EntityData entity) {
-        throw new UnsupportedOperationException("TODO");
-    }
-
-    // ---------------------------------------------------------------- 淘汰与监控
+    // ---------------------------------------------------------------- 纯内存增改删
 
     /**
-     * 定时按桶扫描 {@code owners.keySet()}，由外部 {@link com.slg.common.sched.TimerEngine} 周期调用，不得抛出异常。
-     * <p>实现要点：只对落在本桶的 {@code ownerId} 投递 {@code bizExecutor.execute(ownerId, () -> tryEvictOwner(ownerId))}，
-     * 严禁在定时线程读取 {@link OwnerSlot} 内部。
-     */
-    public void tick() {
-        throw new UnsupportedOperationException("TODO");
-    }
-
-    /**
-     * 在 {@code ownerId} 的 {@code bizExecutor} 线程检查该 owner 名下的全部表，卸载满足条件的表。
-     * <p>单张表的卸载前提：状态为 {@code LOADED}、{@code waiters} 为空、{@code WriteBuffer} 无该表未落盘数据、
-     * 且 {@code evictPolicy.canEvict(ownerId, type, idleMillis)} 返回 {@code true}。
-     * 卸载后调用 {@code evictPolicy.onEvicted(ownerId, type)}；若 {@code slot.tables} 已全部清空，从 {@code owners} 移除该 ownerId。
+     * 新增或覆盖一行实体。要求该表已经装载，否则内存中只有部分行，会被误当作整表。
      *
-     * @return 本次实际卸载的表数量
+     * @throws IllegalStateException 该 ownerId 的这张表尚未装载
      */
-    public int tryEvictOwner(long ownerId) {
-        throw new UnsupportedOperationException("TODO");
+    public void put(EntityData entity) {
+        Objects.requireNonNull(entity, "entity");
+        TableEntry entry = entry(entity.ownerId(), entity.getClass());
+        if (entry == null) {
+            throw new IllegalStateException("table not loaded: owner=" + entity.ownerId()
+                    + ", type=" + entity.getClass().getName());
+        }
+        entry.rows.put(rowKey(entity), entity);
     }
 
-    /** 当前内存中有缓存表的 owner 数量。 */
+    /**
+     * 从内存中移除指定实体对应的行。
+     *
+     * @return 原本存在并被移除返回 {@code true}，否则返回 {@code false}
+     */
+    public boolean remove(EntityData entity) {
+        Objects.requireNonNull(entity, "entity");
+        TableEntry entry = entry(entity.ownerId(), entity.getClass());
+        return entry != null && entry.rows.remove(rowKey(entity)) != null;
+    }
+
+    /**
+     * 按完整主键从内存中移除一行。
+     *
+     * @return 原本存在并被移除返回 {@code true}，否则返回 {@code false}
+     */
+    public boolean removeByKey(Class<? extends EntityData> type, Object... keys) {
+        TableEntry entry = entry(KeyCodec.ownerOf(keys), type);
+        return entry != null && entry.rows.remove(rowKey(type, keys)) != null;
+    }
+
+    // ---------------------------------------------------------------- 卸载（何时卸载由上层按在线/离线状态决定）
+
+    /**
+     * 查询该 {@code ownerId} 当前已装载在内存中的所有表类型集合（只读快照，供上层遍历检查卸载）。
+     */
+    public Set<Class<? extends EntityData>> loadedTypes(long ownerId) {
+        OwnerSlot slot = owners.get(ownerId);
+        if (slot == null) {
+            return Collections.emptySet();
+        }
+        return Set.copyOf(slot.tables.keySet());
+    }
+
+    /**
+     * 从内存中卸载指定的一张表；若卸载后该 {@code ownerId} 名下已无任何表，顺手从 {@link #owners} 移除该 {@code ownerId}。
+     *
+     * @return 实际卸载了该表返回 {@code true}；原本就不在内存中返回 {@code false}
+     */
+    public boolean evict(long ownerId, Class<? extends EntityData> type) {
+        OwnerSlot slot = owners.get(ownerId);
+        if (slot == null || slot.tables.remove(type) == null) {
+            return false;
+        }
+        cachedTableCount.decrementAndGet();
+        if (slot.tables.isEmpty()) {
+            owners.remove(ownerId, slot);
+        }
+        return true;
+    }
+
+    /**
+     * 一次性从内存中卸载该 {@code ownerId} 名下的全部表，并从 {@link #owners} 移除。
+     *
+     * @return 实际卸载的表数量
+     */
+    public int evictOwner(long ownerId) {
+        OwnerSlot slot = owners.remove(ownerId);
+        if (slot == null) {
+            return 0;
+        }
+        int count = slot.tables.size();
+        slot.tables.clear();
+        cachedTableCount.addAndGet(-count);
+        return count;
+    }
+
+    // ---------------------------------------------------------------- 监控视图
+
+    /**
+     * 当前在内存中有驻留数据的 {@code ownerId} 视图（外层 keySet，供上层按桶扫描）。
+     */
+    public Set<Long> ownerIds() {
+        return Collections.unmodifiableSet(owners.keySet());
+    }
+
+    /**
+     * 当前内存中有缓存表的 owner 数量。
+     */
     public int cachedOwners() {
         return owners.size();
     }
 
-    /** 当前缓存在内存中的表总数（含 LOADING 与 LOADED）。 */
+    /**
+     * 当前驻留在内存中的表总数。
+     */
     public int cachedTables() {
         return cachedTableCount.get();
+    }
+
+    private TableEntry entry(long ownerId, Class<? extends EntityData> type) {
+        OwnerSlot slot = owners.get(ownerId);
+        return slot == null ? null : slot.tables.get(type);
+    }
+
+    private static void checkOwnership(long ownerId, Class<?> type, EntityData entity) {
+        Objects.requireNonNull(entity, "entity");
+        if (entity.getClass() != type) {
+            throw new IllegalArgumentException("entity type mismatch: expected=" + type.getName()
+                    + ", actual=" + entity.getClass().getName());
+        }
+        if (entity.ownerId() != ownerId) {
+            throw new IllegalArgumentException("entity owner mismatch: expected=" + ownerId
+                    + ", actual=" + entity.ownerId());
+        }
+    }
+
+    private String rowKey(Class<? extends EntityData> type, Object... keys) {
+        Object[] checked = registry.meta(type).checkKeys(keys);
+        return KeyCodec.encode(checked);
+    }
+
+    /**
+     * 从实体对象生成行 key（用于 load / put / remove）
+     */
+    private String rowKey(EntityData entity) {
+        Object[] checked = registry.meta(entity.getClass()).checkKeys(entity.key());
+        return KeyCodec.encode(checked);
     }
 }
